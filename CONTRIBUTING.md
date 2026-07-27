@@ -34,6 +34,24 @@ bun check        # Check for issues
 bun check:fix    # Auto-fix issues
 ```
 
+### Tests
+
+Run the whole suite from the repo root:
+
+```bash
+bun test         # every package, via Turborepo
+```
+
+Run one package while you work on it:
+
+```bash
+bun test --cwd packages/core
+```
+
+Use `bun test` from the **root**, not bare `bun test` inside a package that has
+not been built — several packages import their workspace dependencies from
+`dist/`, and the root task builds those first.
+
 ### Project structure
 
 | Package | What it does |
@@ -52,7 +70,7 @@ New node kinds and sidebar panels can ship as a plugin instead of editing the bu
 
 1. **Fork the repo** and create a branch from `main`
 2. **Make your changes** and test locally with `bun dev`
-3. **Run `bun check`** to make sure linting passes
+3. **Run `bun check` and `bun test`** to make sure linting and tests pass
 4. **Open a PR** with a clear description of what changed and why
 5. **Link related issues** if applicable (e.g., "Fixes #42")
 
