@@ -19,8 +19,10 @@ import {
 } from '../services/storey'
 import {
   getSceneHistoryPauseDepth,
+  isSceneCommitTransactionActive,
   pauseSceneHistory,
   resumeSceneHistory,
+  subscribeSceneCommits,
 } from '../store/history-control'
 import {
   getClampedWallCurveOffset,
@@ -81,6 +83,21 @@ export type AutoZoneSyncPlan = {
   update: Array<{ id: ZoneNodeType['id']; data: Partial<ZoneNodeType> }>
 }
 
+type AutoSurfaceKind = 'slab' | 'ceiling'
+
+type AutoSurfaceSuppressionMetadata = Partial<Record<AutoSurfaceKind, string[]>>
+
+type AutoSurfaceSnapshot = {
+  id: string
+  levelId: string
+  kind: AutoSurfaceKind
+  roomSignature: string
+}
+
+export type AutoSlabPlanningContext = {
+  suppressedRoomSignatures?: readonly string[]
+}
+
 const DEFAULT_AUTO_SLAB_ELEVATION = 0.05
 const CEILING_HEIGHT_EPSILON = 1e-6
 const ROOM_CURVE_TOLERANCE = 0.04
@@ -103,6 +120,7 @@ const COVERAGE_SAMPLE_STEPS = 12
 // no wall/slab inputs anymore — only the bound for the explicit-height
 // reactive re-clamp below.
 export type AutoCeilingPlanningContext = {
+  suppressedRoomSignatures?: readonly string[]
   /** Stored storey height of the level being planned (floor-to-floor). */
   storeyHeight?: number
   /**
@@ -154,6 +172,92 @@ function polygonSignature(points: Point2D[]) {
   const forward = minRotationSignature(keys)
   const reversed = minRotationSignature([...keys].reverse())
   return forward < reversed ? forward : reversed
+}
+
+function readAutoSurfaceSuppressions(level: unknown): AutoSurfaceSuppressionMetadata {
+  if (!(level && typeof level === 'object' && 'metadata' in level)) return {}
+  const metadata = level.metadata
+  if (!(metadata && typeof metadata === 'object' && !Array.isArray(metadata))) return {}
+  const value = (metadata as Record<string, unknown>).autoSurfaceSuppressions
+  if (!(value && typeof value === 'object' && !Array.isArray(value))) return {}
+
+  const record = value as Record<string, unknown>
+  return {
+    slab: Array.isArray(record.slab)
+      ? record.slab.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+    ceiling: Array.isArray(record.ceiling)
+      ? record.ceiling.filter((entry): entry is string => typeof entry === 'string')
+      : [],
+  }
+}
+
+function autoSurfaceSnapshots(nodes: Record<string, any>) {
+  const snapshots = new Map<string, AutoSurfaceSnapshot>()
+
+  for (const node of Object.values(nodes)) {
+    if (
+      !(
+        node &&
+        (node.type === 'slab' || node.type === 'ceiling') &&
+        node.autoFromWalls === true &&
+        typeof node.parentId === 'string' &&
+        Array.isArray(node.polygon)
+      )
+    ) {
+      continue
+    }
+
+    snapshots.set(node.id, {
+      id: node.id,
+      levelId: node.parentId,
+      kind: node.type,
+      roomSignature: polygonSignature(node.polygon.map(pointFromTuple)),
+    })
+  }
+
+  return snapshots
+}
+
+function recordDeletedAutoSurfaceSuppressions(
+  previousSurfaces: Map<string, AutoSurfaceSnapshot>,
+  nodes: Record<string, any>,
+  sceneStore: any,
+) {
+  const additionsByLevel = new Map<string, AutoSurfaceSuppressionMetadata>()
+
+  for (const surface of previousSurfaces.values()) {
+    if (nodes[surface.id] || nodes[surface.levelId]?.type !== 'level') continue
+    const additions = additionsByLevel.get(surface.levelId) ?? {}
+    const signatures = additions[surface.kind] ?? []
+    if (!signatures.includes(surface.roomSignature)) signatures.push(surface.roomSignature)
+    additions[surface.kind] = signatures
+    additionsByLevel.set(surface.levelId, additions)
+  }
+
+  const updates = [...additionsByLevel.entries()].flatMap(([levelId, additions]) => {
+    const level = nodes[levelId]
+    if (level?.type !== 'level') return []
+    const existing = readAutoSurfaceSuppressions(level)
+    const next: AutoSurfaceSuppressionMetadata = {
+      slab: [...new Set([...(existing.slab ?? []), ...(additions.slab ?? [])])],
+      ceiling: [...new Set([...(existing.ceiling ?? []), ...(additions.ceiling ?? [])])],
+    }
+    return [
+      {
+        id: levelId,
+        data: {
+          metadata: {
+            ...(level.metadata && typeof level.metadata === 'object' ? level.metadata : {}),
+            autoSurfaceSuppressions: next,
+          },
+        },
+      },
+    ]
+  })
+
+  if (updates.length > 0) sceneStore.getState().updateNodes(updates)
+  return updates.length > 0
 }
 
 function samePointWithinTolerance(a: Point2D, b: Point2D, tolerance = 1e-4) {
@@ -653,7 +757,6 @@ function extractRooms(walls: WallNode[]): ExtractedRoom[] {
 
       const signedArea = polygonArea(polygon)
       if (signedArea <= 0) continue
-      if (signedArea < 0.5 || signedArea > 10_000) continue
 
       const signature = polygonSignature(polygon)
       if (rooms.some((room) => polygonSignature(room.polygon) === signature)) continue
@@ -771,6 +874,134 @@ function sameTuplePolygon(current: Array<[number, number]>, next: Array<[number,
     current.length === next.length &&
     current.every((point, index) => point[0] === next[index]?.[0] && point[1] === next[index]?.[1])
   )
+}
+
+function sameTuplePolygons(
+  current: Array<Array<[number, number]>>,
+  next: Array<Array<[number, number]>>,
+) {
+  return (
+    current.length === next.length &&
+    current.every((polygon, index) => {
+      const nextPolygon = next[index]
+      return nextPolygon ? sameTuplePolygon(polygon, nextPolygon) : false
+    })
+  )
+}
+
+type SurfaceWithOpenings = {
+  id: string
+  holes: Array<Array<[number, number]>>
+  holeMetadata: SlabNodeType['holeMetadata']
+}
+
+function partitionSurfaceOpenings(
+  surface: SurfaceWithOpenings,
+  roomIndices: number[],
+  detected: DetectedRoom[],
+) {
+  const assignments = new Map<
+    number,
+    {
+      holes: Array<Array<[number, number]>>
+      holeMetadata: SlabNodeType['holeMetadata']
+    }
+  >()
+  for (const roomIndex of roomIndices) {
+    assignments.set(roomIndex, { holes: [], holeMetadata: [] })
+  }
+
+  surface.holes.forEach((hole, holeIndex) => {
+    const holePolygon = hole.map(pointFromTuple)
+    const holeCentroid = polygonCentroid(holePolygon)
+    let bestRoomIndex: number | null = null
+    let bestCoverage = Number.NEGATIVE_INFINITY
+    let bestDistance = Number.POSITIVE_INFINITY
+
+    for (const roomIndex of roomIndices) {
+      const room = detected[roomIndex]
+      if (!room) continue
+      const coverage = polygonCoverageRatio(holePolygon, [room.poly])
+      const distance = Math.hypot(
+        holeCentroid.x - room.centroid.x,
+        holeCentroid.y - room.centroid.y,
+      )
+      if (
+        coverage > bestCoverage + 1e-6 ||
+        (Math.abs(coverage - bestCoverage) <= 1e-6 && distance < bestDistance)
+      ) {
+        bestRoomIndex = roomIndex
+        bestCoverage = coverage
+        bestDistance = distance
+      }
+    }
+
+    if (bestRoomIndex == null) return
+    const assignment = assignments.get(bestRoomIndex)
+    if (!assignment) return
+    assignment.holes.push(hole)
+    assignment.holeMetadata.push(surface.holeMetadata[holeIndex] ?? { source: 'manual' })
+  })
+
+  return assignments
+}
+
+function sameHoleMetadata(
+  current: SlabNodeType['holeMetadata'],
+  next: SlabNodeType['holeMetadata'],
+) {
+  return (
+    current.length === next.length &&
+    current.every((metadata, index) => {
+      const candidate = next[index]
+      return (
+        candidate?.source === metadata.source &&
+        candidate.stairId === metadata.stairId &&
+        candidate.elevatorId === metadata.elevatorId
+      )
+    })
+  )
+}
+
+function mergedSurfaceOpenings(surfaces: SurfaceWithOpenings[]) {
+  const holes: Array<Array<[number, number]>> = []
+  const holeMetadata: SlabNodeType['holeMetadata'] = []
+  const seen = new Set<string>()
+
+  for (const surface of surfaces) {
+    surface.holes.forEach((hole, index) => {
+      const metadata = surface.holeMetadata[index] ?? { source: 'manual' }
+      const key = JSON.stringify([hole, metadata])
+      if (seen.has(key)) return
+      seen.add(key)
+      holes.push(hole)
+      holeMetadata.push(metadata)
+    })
+  }
+
+  return { holes, holeMetadata }
+}
+
+function slabMergeSettingsSignature(slab: SlabNodeType) {
+  return JSON.stringify([
+    slab.elevation,
+    slab.thickness,
+    slab.recessed,
+    slab.material ?? null,
+    slab.materialPreset ?? null,
+    slab.slots ?? null,
+    slab.visible,
+  ])
+}
+
+function ceilingMergeSettingsSignature(ceiling: CeilingNodeType) {
+  return JSON.stringify([
+    ceiling.height ?? null,
+    ceiling.material ?? null,
+    ceiling.materialPreset ?? null,
+    ceiling.slots ?? null,
+    ceiling.visible,
+  ])
 }
 
 function wallGeometrySignature(wall: WallNode) {
@@ -943,7 +1174,9 @@ export function resolveAutoZonePolygon(
 export function planAutoSlabsForLevel(
   roomPolygons: Point2D[][],
   existingSlabs: SlabNodeType[],
+  context: AutoSlabPlanningContext = {},
 ): AutoSlabSyncPlan {
+  const suppressedRoomSignatures = new Set(context.suppressedRoomSignatures ?? [])
   const manualSlabs = existingSlabs.filter((slab) => !slab.autoFromWalls)
   const manualSignatures = new Set(
     manualSlabs.map((slab) => polygonSignature(slab.polygon.map(pointFromTuple))),
@@ -969,7 +1202,10 @@ export function planAutoSlabsForLevel(
     }))
 
   const detected = detectedAll.filter(
-    ({ sig, poly }) => !manualSignatures.has(sig) && !matchesManualFootprint(poly, manualPolygons),
+    ({ sig, poly }) =>
+      !suppressedRoomSignatures.has(sig) &&
+      !manualSignatures.has(sig) &&
+      !matchesManualFootprint(poly, manualPolygons),
   )
 
   const existingAuto = existingSlabs.filter((slab) => slab.autoFromWalls)
@@ -984,9 +1220,30 @@ export function planAutoSlabsForLevel(
     }
   })
 
+  const conflictingMergeSlabIds = new Set<string>()
+  const conflictingMergeSlabRoomIndices = new Set<number>()
+  const compatibleMergeSlabsByRoomIndex = new Map<number, SlabNodeType[]>()
+  detected.forEach((room, roomIndex) => {
+    const contributors = existingAuto.filter(
+      (slab) =>
+        polygonCoverageRatio(slab.polygon.map(pointFromTuple), [room.poly]) >=
+        ORPHAN_MERGE_COVERAGE_THRESHOLD,
+    )
+    if (contributors.length < 2) return
+
+    const signatures = new Set(contributors.map(slabMergeSettingsSignature))
+    if (signatures.size > 1) {
+      conflictingMergeSlabRoomIndices.add(roomIndex)
+      for (const slab of contributors) conflictingMergeSlabIds.add(slab.id)
+      return
+    }
+    compatibleMergeSlabsByRoomIndex.set(roomIndex, contributors)
+  })
+
   const matchedSlabIds = new Set<string>()
   const matchedDetectedIdx = new Set<number>()
-  const updatesById = new Map<string, [number, number][]>()
+  const roomIndexBySlabId = new Map<string, number>()
+  const sourceSlabIdByRoomIndex = new Map<number, string>()
 
   const autoBySignature = new Map<string, Array<(typeof existingAutoMeta)[number]>>()
   for (const entry of existingAutoMeta) {
@@ -996,12 +1253,17 @@ export function planAutoSlabsForLevel(
   }
 
   detected.forEach((room, index) => {
+    if (conflictingMergeSlabRoomIndices.has(index)) {
+      matchedDetectedIdx.add(index)
+      return
+    }
     const existing = autoBySignature.get(room.sig)?.shift()
     if (!existing) return
 
     matchedDetectedIdx.add(index)
     matchedSlabIds.add(existing.slab.id)
-    updatesById.set(existing.slab.id, room.poly.map(pointToTuple))
+    roomIndexBySlabId.set(existing.slab.id, index)
+    sourceSlabIdByRoomIndex.set(index, existing.slab.id)
   })
 
   const remainingDetected = detected
@@ -1036,14 +1298,31 @@ export function planAutoSlabsForLevel(
 
     matchedDetectedIdx.add(index)
     matchedSlabIds.add(bestMatch.entry.slab.id)
-    updatesById.set(bestMatch.entry.slab.id, room.poly.map(pointToTuple))
+    roomIndexBySlabId.set(bestMatch.entry.slab.id, index)
+    sourceSlabIdByRoomIndex.set(index, bestMatch.entry.slab.id)
   }
+
+  detected.forEach((room, index) => {
+    if (sourceSlabIdByRoomIndex.has(index)) return
+    let bestSource: { id: string; coverage: number } | null = null
+    for (const entry of existingAutoMeta) {
+      const coverage = polygonCoverageRatio(room.poly, [entry.slab.polygon.map(pointFromTuple)])
+      if (coverage <= 0 || (bestSource && coverage <= bestSource.coverage)) continue
+      bestSource = { id: entry.slab.id, coverage }
+    }
+    if (bestSource) sourceSlabIdByRoomIndex.set(index, bestSource.id)
+  })
 
   const detectedRoomPolygons = detectedAll.map((room) => room.poly)
   const slabsToDelete: Array<SlabNodeType['id']> = []
   const slabDemotions: AutoSlabSyncPlan['update'] = []
   for (const slab of existingAuto) {
-    if (updatesById.has(slab.id)) continue
+    if (roomIndexBySlabId.has(slab.id)) continue
+
+    if (conflictingMergeSlabIds.has(slab.id)) {
+      slabDemotions.push({ id: slab.id, data: { autoFromWalls: false } })
+      continue
+    }
 
     const coverage = polygonCoverageRatio(slab.polygon.map(pointFromTuple), detectedRoomPolygons)
     if (coverage >= ORPHAN_MERGE_COVERAGE_THRESHOLD) {
@@ -1055,17 +1334,36 @@ export function planAutoSlabsForLevel(
     }
   }
 
-  const slabsToUpdate = [
-    ...existingAuto
-      .filter((slab) => updatesById.has(slab.id))
-      .flatMap((slab) => {
-        const polygon = updatesById.get(slab.id)
-        if (!polygon) return []
+  const openingAssignmentsBySlabId = new Map<string, ReturnType<typeof partitionSurfaceOpenings>>()
+  for (const slab of existingAuto) {
+    const roomIndices = [...sourceSlabIdByRoomIndex.entries()]
+      .filter(([, slabId]) => slabId === slab.id)
+      .map(([roomIndex]) => roomIndex)
+    if (roomIndices.length === 0) continue
+    openingAssignmentsBySlabId.set(slab.id, partitionSurfaceOpenings(slab, roomIndices, detected))
+  }
 
-        return sameTuplePolygon(slab.polygon, polygon) ? [] : [{ id: slab.id, data: { polygon } }]
-      }),
-    ...slabDemotions,
-  ]
+  const slabsToUpdate = existingAuto.flatMap((slab) => {
+    const roomIndex = roomIndexBySlabId.get(slab.id)
+    if (roomIndex == null) return []
+    const room = detected[roomIndex]
+    if (!room) return []
+    const polygon = room.poly.map(pointToTuple)
+    const openings = compatibleMergeSlabsByRoomIndex.has(roomIndex)
+      ? mergedSurfaceOpenings(compatibleMergeSlabsByRoomIndex.get(roomIndex) ?? [])
+      : (openingAssignmentsBySlabId.get(slab.id)?.get(roomIndex) ?? {
+          holes: [],
+          holeMetadata: [],
+        })
+    const data: Partial<SlabNodeType> = {}
+    if (!sameTuplePolygon(slab.polygon, polygon)) data.polygon = polygon
+    if (!sameTuplePolygons(slab.holes, openings.holes)) data.holes = openings.holes
+    if (!sameHoleMetadata(slab.holeMetadata, openings.holeMetadata)) {
+      data.holeMetadata = openings.holeMetadata
+    }
+    return Object.keys(data).length > 0 ? [{ id: slab.id, data }] : []
+  })
+  slabsToUpdate.push(...slabDemotions)
 
   const plannedSlabsForNaming: Array<{ name?: string }> = [...existingSlabs]
   const slabsToCreate: SlabNodeType[] = []
@@ -1077,13 +1375,23 @@ export function planAutoSlabsForLevel(
 
     const name = nextAutoRoomName(plannedSlabsForNaming, 'Slab')
     plannedSlabsForNaming.push({ name })
+    const sourceId = sourceSlabIdByRoomIndex.get(index)
+    const source = sourceId ? existingAuto.find((slab) => slab.id === sourceId) : undefined
+    const openings = sourceId ? openingAssignmentsBySlabId.get(sourceId)?.get(index) : undefined
 
     slabsToCreate.push(
       SlabNode.parse({
         name,
         polygon: room.poly.map(pointToTuple),
-        holes: [],
-        elevation: DEFAULT_AUTO_SLAB_ELEVATION,
+        holes: openings?.holes ?? [],
+        holeMetadata: openings?.holeMetadata ?? [],
+        elevation: source?.elevation ?? DEFAULT_AUTO_SLAB_ELEVATION,
+        thickness: source?.thickness,
+        recessed: source?.recessed,
+        material: source?.material,
+        materialPreset: source?.materialPreset,
+        slots: source?.slots,
+        visible: source?.visible,
         autoFromWalls: true,
       }),
     )
@@ -1101,8 +1409,9 @@ function syncAutoSlabsForLevel(
   roomPolygons: Point2D[][],
   existingSlabs: SlabNodeType[],
   sceneStore: any,
+  context: AutoSlabPlanningContext = {},
 ) {
-  const plan = planAutoSlabsForLevel(roomPolygons, existingSlabs)
+  const plan = planAutoSlabsForLevel(roomPolygons, existingSlabs, context)
 
   if (plan.delete.length > 0) {
     sceneStore.getState().deleteNodes(plan.delete)
@@ -1124,6 +1433,7 @@ export function planAutoCeilingsForLevel(
   existingCeilings: CeilingNodeType[],
   context: AutoCeilingPlanningContext = {},
 ): AutoCeilingSyncPlan {
+  const suppressedRoomSignatures = new Set(context.suppressedRoomSignatures ?? [])
   const manualCeilings = existingCeilings.filter((ceiling) => !ceiling.autoFromWalls)
   const manualSignatures = new Set(
     manualCeilings.map((ceiling) => polygonSignature(ceiling.polygon.map(pointFromTuple))),
@@ -1149,7 +1459,10 @@ export function planAutoCeilingsForLevel(
     }))
 
   const detected = detectedAll.filter(
-    ({ sig, poly }) => !manualSignatures.has(sig) && !matchesManualFootprint(poly, manualPolygons),
+    ({ sig, poly }) =>
+      !suppressedRoomSignatures.has(sig) &&
+      !manualSignatures.has(sig) &&
+      !matchesManualFootprint(poly, manualPolygons),
   )
 
   const existingAuto = existingCeilings.filter((ceiling) => ceiling.autoFromWalls)
@@ -1164,9 +1477,30 @@ export function planAutoCeilingsForLevel(
     }
   })
 
+  const conflictingMergeCeilingIds = new Set<string>()
+  const conflictingMergeCeilingRoomIndices = new Set<number>()
+  const compatibleMergeCeilingsByRoomIndex = new Map<number, CeilingNodeType[]>()
+  detected.forEach((room, roomIndex) => {
+    const contributors = existingAuto.filter(
+      (ceiling) =>
+        polygonCoverageRatio(ceiling.polygon.map(pointFromTuple), [room.poly]) >=
+        ORPHAN_MERGE_COVERAGE_THRESHOLD,
+    )
+    if (contributors.length < 2) return
+
+    const signatures = new Set(contributors.map(ceilingMergeSettingsSignature))
+    if (signatures.size > 1) {
+      conflictingMergeCeilingRoomIndices.add(roomIndex)
+      for (const ceiling of contributors) conflictingMergeCeilingIds.add(ceiling.id)
+      return
+    }
+    compatibleMergeCeilingsByRoomIndex.set(roomIndex, contributors)
+  })
+
   const matchedCeilingIds = new Set<string>()
   const matchedDetectedIdx = new Set<number>()
-  const updatesById = new Map<string, { polygon: [number, number][] }>()
+  const roomIndexByCeilingId = new Map<string, number>()
+  const sourceCeilingIdByRoomIndex = new Map<number, string>()
 
   const autoBySignature = new Map<string, Array<(typeof existingAutoMeta)[number]>>()
   for (const entry of existingAutoMeta) {
@@ -1176,14 +1510,17 @@ export function planAutoCeilingsForLevel(
   }
 
   detected.forEach((room, index) => {
+    if (conflictingMergeCeilingRoomIndices.has(index)) {
+      matchedDetectedIdx.add(index)
+      return
+    }
     const existing = autoBySignature.get(room.sig)?.shift()
     if (!existing) return
 
     matchedDetectedIdx.add(index)
     matchedCeilingIds.add(existing.ceiling.id)
-    updatesById.set(existing.ceiling.id, {
-      polygon: room.poly.map(pointToTuple),
-    })
+    roomIndexByCeilingId.set(existing.ceiling.id, index)
+    sourceCeilingIdByRoomIndex.set(index, existing.ceiling.id)
   })
 
   const remainingDetected = detected
@@ -1218,16 +1555,31 @@ export function planAutoCeilingsForLevel(
 
     matchedDetectedIdx.add(index)
     matchedCeilingIds.add(bestMatch.entry.ceiling.id)
-    updatesById.set(bestMatch.entry.ceiling.id, {
-      polygon: room.poly.map(pointToTuple),
-    })
+    roomIndexByCeilingId.set(bestMatch.entry.ceiling.id, index)
+    sourceCeilingIdByRoomIndex.set(index, bestMatch.entry.ceiling.id)
   }
+
+  detected.forEach((room, index) => {
+    if (sourceCeilingIdByRoomIndex.has(index)) return
+    let bestSource: { id: string; coverage: number } | null = null
+    for (const entry of existingAutoMeta) {
+      const coverage = polygonCoverageRatio(room.poly, [entry.ceiling.polygon.map(pointFromTuple)])
+      if (coverage <= 0 || (bestSource && coverage <= bestSource.coverage)) continue
+      bestSource = { id: entry.ceiling.id, coverage }
+    }
+    if (bestSource) sourceCeilingIdByRoomIndex.set(index, bestSource.id)
+  })
 
   const detectedRoomPolygons = detectedAll.map((room) => room.poly)
   const ceilingsToDelete: Array<CeilingNodeType['id']> = []
   const ceilingDemotions: AutoCeilingSyncPlan['update'] = []
   for (const ceiling of existingAuto) {
-    if (updatesById.has(ceiling.id)) continue
+    if (roomIndexByCeilingId.has(ceiling.id)) continue
+
+    if (conflictingMergeCeilingIds.has(ceiling.id)) {
+      ceilingDemotions.push({ id: ceiling.id, data: { autoFromWalls: false } })
+      continue
+    }
 
     const coverage = polygonCoverageRatio(ceiling.polygon.map(pointFromTuple), detectedRoomPolygons)
     if (coverage >= ORPHAN_MERGE_COVERAGE_THRESHOLD) {
@@ -1254,20 +1606,48 @@ export function planAutoCeilingsForLevel(
       : []
   })
 
-  const ceilingsToUpdate = [
-    // Auto ceilings only track their room's POLYGON here — their height is
-    // follows-mode (absent) and derives from the level top at read time.
-    ...existingAuto
-      .filter((ceiling) => updatesById.has(ceiling.id))
-      .flatMap((ceiling) => {
-        const update = updatesById.get(ceiling.id)
-        if (!update) return []
-        if (sameTuplePolygon(ceiling.polygon, update.polygon)) return []
-        return [{ id: ceiling.id, data: { polygon: update.polygon } }]
-      }),
-    ...ceilingDemotions,
-    ...manualClamps,
-  ]
+  const openingAssignmentsByCeilingId = new Map<
+    string,
+    ReturnType<typeof partitionSurfaceOpenings>
+  >()
+  for (const ceiling of existingAuto) {
+    const roomIndices = [...sourceCeilingIdByRoomIndex.entries()]
+      .filter(([, ceilingId]) => ceilingId === ceiling.id)
+      .map(([roomIndex]) => roomIndex)
+    if (roomIndices.length === 0) continue
+    openingAssignmentsByCeilingId.set(
+      ceiling.id,
+      partitionSurfaceOpenings(ceiling, roomIndices, detected),
+    )
+  }
+
+  const ceilingsToUpdate = existingAuto.flatMap((ceiling) => {
+    const roomIndex = roomIndexByCeilingId.get(ceiling.id)
+    if (roomIndex == null) return []
+    const room = detected[roomIndex]
+    if (!room) return []
+    const polygon = room.poly.map(pointToTuple)
+    const openings = compatibleMergeCeilingsByRoomIndex.has(roomIndex)
+      ? mergedSurfaceOpenings(compatibleMergeCeilingsByRoomIndex.get(roomIndex) ?? [])
+      : (openingAssignmentsByCeilingId.get(ceiling.id)?.get(roomIndex) ?? {
+          holes: [],
+          holeMetadata: [],
+        })
+    const data: Partial<CeilingNodeType> = {}
+    if (!sameTuplePolygon(ceiling.polygon, polygon)) data.polygon = polygon
+    if (!sameTuplePolygons(ceiling.holes, openings.holes)) data.holes = openings.holes
+    if (!sameHoleMetadata(ceiling.holeMetadata, openings.holeMetadata)) {
+      data.holeMetadata = openings.holeMetadata
+    }
+    if (ceiling.height != null) {
+      const bound = resolveCeilingClampBound(polygon, context)
+      if (Number.isFinite(bound) && ceiling.height > bound + CEILING_HEIGHT_EPSILON) {
+        data.height = bound
+      }
+    }
+    return Object.keys(data).length > 0 ? [{ id: ceiling.id, data }] : []
+  })
+  ceilingsToUpdate.push(...ceilingDemotions, ...manualClamps)
 
   const plannedCeilingsForNaming: Array<{ name?: string }> = [...existingCeilings]
   const ceilingsToCreate: CeilingNodeType[] = []
@@ -1279,15 +1659,32 @@ export function planAutoCeilingsForLevel(
 
     const name = nextAutoRoomName(plannedCeilingsForNaming, 'Ceiling')
     plannedCeilingsForNaming.push({ name })
+    const sourceId = sourceCeilingIdByRoomIndex.get(index)
+    const source = sourceId ? existingAuto.find((ceiling) => ceiling.id === sourceId) : undefined
+    const openings = sourceId ? openingAssignmentsByCeilingId.get(sourceId)?.get(index) : undefined
+    const inheritedHeight =
+      source?.height == null
+        ? {}
+        : {
+            height: Math.min(
+              source.height,
+              resolveCeilingClampBound(room.poly.map(pointToTuple), context),
+            ),
+          }
 
-    // Height-less on purpose: auto ceilings follow the level top (the
-    // clamp bound) through `resolveCeilingHeight` instead of baking a
-    // derived height that would go stale on level-height edits.
+    // Uncustomized auto ceilings stay height-less so they continue to follow
+    // the level top; an inherited explicit height is clamped to the new room.
     ceilingsToCreate.push(
       CeilingNode.parse({
         name,
         polygon: room.poly.map(pointToTuple),
-        holes: [],
+        holes: openings?.holes ?? [],
+        holeMetadata: openings?.holeMetadata ?? [],
+        material: source?.material,
+        materialPreset: source?.materialPreset,
+        slots: source?.slots,
+        visible: source?.visible,
+        ...inheritedHeight,
         autoFromWalls: true,
       }),
     )
@@ -1394,9 +1791,12 @@ function runSpaceDetection(
       )
     }
 
-    const parsedSlabs = slabs.map((slab: any) => SlabNode.parse(slab))
-    syncAutoSlabsForLevel(levelId, roomPolygons, parsedSlabs, sceneStore)
     const levelNode = nodes[levelId]
+    const suppressions = readAutoSurfaceSuppressions(levelNode)
+    const parsedSlabs = slabs.map((slab: any) => SlabNode.parse(slab))
+    syncAutoSlabsForLevel(levelId, roomPolygons, parsedSlabs, sceneStore, {
+      suppressedRoomSignatures: suppressions.slab,
+    })
     const storeyHeight =
       levelNode?.type === 'level'
         ? getStoredLevelHeight(levelNode as LevelNode)
@@ -1407,6 +1807,7 @@ function runSpaceDetection(
       ceilings.map((ceiling: any) => CeilingNode.parse(ceiling)),
       sceneStore,
       {
+        suppressedRoomSignatures: suppressions.ceiling,
         storeyHeight,
         ceilingClampBound: (polygon) => getCeilingClampBound(levelId, nodes, polygon),
       },
@@ -1454,25 +1855,40 @@ export function initSpaceDetectionSync(sceneStore: any, editorStore: any): () =>
   // scene that merely loaded — rerunning on hydration resurrected auto slabs
   // the user had deleted in an earlier session.
   const previousSnapshots = levelStructureSnapshots(sceneStore.getState().nodes)
+  let previousAutoSurfaces = autoSurfaceSnapshots(sceneStore.getState().nodes)
   let isProcessing = false
 
-  const unsubscribe = sceneStore.subscribe((state: any) => {
+  const processNodes = (incomingNodes: any) => {
     if (isProcessing) return
     if (getSceneHistoryPauseDepth() > 0) return
 
-    const nodes = state.nodes
-    const currentSnapshots = levelStructureSnapshots(nodes)
-
-    // Paused: roll the snapshot forward so we don't backfill (and re-duplicate)
-    // every paused change once detection resumes. Whatever the AI built while
-    // paused becomes the new baseline; only future changes will reconcile.
     if (spaceDetectionPauseDepth > 0) {
+      const pausedSnapshots = levelStructureSnapshots(incomingNodes)
       previousSnapshots.clear()
-      for (const [levelId, snapshot] of currentSnapshots.entries()) {
+      for (const [levelId, snapshot] of pausedSnapshots.entries()) {
         previousSnapshots.set(levelId, snapshot)
       }
+      previousAutoSurfaces = autoSurfaceSnapshots(incomingNodes)
       return
     }
+
+    let nodes = incomingNodes
+    const deletedSurfaceSuppressionNeeded = [...previousAutoSurfaces.values()].some(
+      (surface) => !nodes[surface.id] && nodes[surface.levelId]?.type === 'level',
+    )
+    if (deletedSurfaceSuppressionNeeded) {
+      isProcessing = true
+      pauseSceneHistory(sceneStore)
+      try {
+        recordDeletedAutoSurfaceSuppressions(previousAutoSurfaces, nodes, sceneStore)
+        nodes = sceneStore.getState().nodes
+      } finally {
+        resumeSceneHistory(sceneStore)
+        isProcessing = false
+      }
+    }
+
+    const currentSnapshots = levelStructureSnapshots(nodes)
 
     const levelsToUpdate = new Set<string>()
     for (const levelId of new Set([...previousSnapshots.keys(), ...currentSnapshots.keys()])) {
@@ -1492,6 +1908,7 @@ export function initSpaceDetectionSync(sceneStore: any, editorStore: any): () =>
       for (const [levelId, snapshot] of currentSnapshots.entries()) {
         previousSnapshots.set(levelId, snapshot)
       }
+      previousAutoSurfaces = autoSurfaceSnapshots(nodes)
       return
     }
 
@@ -1506,11 +1923,28 @@ export function initSpaceDetectionSync(sceneStore: any, editorStore: any): () =>
       for (const [levelId, snapshot] of postRunSnapshots.entries()) {
         previousSnapshots.set(levelId, snapshot)
       }
+      previousAutoSurfaces = autoSurfaceSnapshots(sceneStore.getState().nodes)
       isProcessing = false
     }
+  }
+
+  const unsubscribeStore = sceneStore.subscribe((state: any) => {
+    // A single semantic edit can contain several store writes (for example:
+    // create both wall halves, delete the original, then create the divider).
+    // Those intermediate graphs are intentionally invalid. Reconcile once from
+    // the coalesced scene commit below instead of demoting surfaces against a
+    // transient half-written topology.
+    if (isSceneCommitTransactionActive()) return
+    processNodes(state.nodes)
+  })
+  const unsubscribeCommits = subscribeSceneCommits((commit) => {
+    processNodes(commit.current.nodes)
   })
 
-  return unsubscribe
+  return () => {
+    unsubscribeStore()
+    unsubscribeCommits()
+  }
 }
 
 export function wallTouchesOthers(wall: WallNode, otherWalls: WallNode[]): boolean {

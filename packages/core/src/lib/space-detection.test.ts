@@ -155,6 +155,102 @@ describe('planAutoCeilingsForLevel', () => {
     expect(plan.delete[0]).not.toBe(survivorId)
   })
 
+  test('preserves conflicting merged ceilings as separate manual surfaces', () => {
+    const leftCeiling = CeilingNode.parse({
+      polygon: [
+        [0, 0],
+        [4, 0],
+        [4, 3],
+        [0, 3],
+      ],
+      height: 2.4,
+      slots: { surface: 'library:red' },
+      autoFromWalls: true,
+    })
+    const rightCeiling = CeilingNode.parse({
+      polygon: [
+        [4, 0],
+        [8, 0],
+        [8, 3],
+        [4, 3],
+      ],
+      slots: { surface: 'library:blue' },
+      autoFromWalls: true,
+    })
+    const mergedRoom = [
+      { x: 0, y: 0 },
+      { x: 8, y: 0 },
+      { x: 8, y: 3 },
+      { x: 0, y: 3 },
+    ]
+
+    const plan = planAutoCeilingsForLevel([mergedRoom], [leftCeiling, rightCeiling])
+
+    expect(plan.create).toHaveLength(0)
+    expect(plan.delete).toHaveLength(0)
+    expect(plan.update).toEqual(
+      expect.arrayContaining([
+        { id: leftCeiling.id, data: { autoFromWalls: false } },
+        { id: rightCeiling.id, data: { autoFromWalls: false } },
+      ]),
+    )
+  })
+
+  test('unions openings when compatible ceilings merge', () => {
+    const leftHole: Array<[number, number]> = [
+      [1, 1],
+      [2, 1],
+      [2, 2],
+      [1, 2],
+    ]
+    const rightHole: Array<[number, number]> = [
+      [6, 1],
+      [7, 1],
+      [7, 2],
+      [6, 2],
+    ]
+    const leftCeiling = CeilingNode.parse({
+      polygon: [
+        [0, 0],
+        [4, 0],
+        [4, 3],
+        [0, 3],
+      ],
+      holes: [leftHole],
+      holeMetadata: [{ source: 'manual' }],
+      autoFromWalls: true,
+    })
+    const rightCeiling = CeilingNode.parse({
+      polygon: [
+        [4, 0],
+        [8, 0],
+        [8, 3],
+        [4, 3],
+      ],
+      holes: [rightHole],
+      holeMetadata: [{ source: 'stair', stairId: 'stair_right' }],
+      autoFromWalls: true,
+    })
+    const mergedRoom = [
+      { x: 0, y: 0 },
+      { x: 8, y: 0 },
+      { x: 8, y: 3 },
+      { x: 0, y: 3 },
+    ]
+
+    const plan = planAutoCeilingsForLevel([mergedRoom], [leftCeiling, rightCeiling])
+    const survivor = [leftCeiling, rightCeiling].find(
+      (ceiling) => ceiling.id === plan.update[0]?.id,
+    )
+    const merged = CeilingNode.parse({ ...survivor, ...plan.update[0]?.data })
+
+    expect(plan.delete).toHaveLength(1)
+    expect(merged.holes).toEqual(expect.arrayContaining([leftHole, rightHole]))
+    expect(merged.holeMetadata).toEqual(
+      expect.arrayContaining([{ source: 'manual' }, { source: 'stair', stairId: 'stair_right' }]),
+    )
+  })
+
   test('a demoted ceiling suppresses re-creating an auto ceiling when the room re-forms', () => {
     const ceiling = CeilingNode.parse({
       polygon: square,
@@ -175,6 +271,60 @@ describe('planAutoCeilingsForLevel', () => {
     expect(plan.create).toHaveLength(0)
     expect(plan.update).toHaveLength(0)
     expect(plan.delete).toHaveLength(0)
+  })
+
+  test('a split ceiling inherits customization and keeps each opening with its room', () => {
+    const leftHole: Array<[number, number]> = [
+      [0.5, 0.5],
+      [1, 0.5],
+      [1, 1],
+      [0.5, 1],
+    ]
+    const rightHole: Array<[number, number]> = [
+      [3, 0.5],
+      [3.5, 0.5],
+      [3.5, 1],
+      [3, 1],
+    ]
+    const ceiling = CeilingNode.parse({
+      polygon: square,
+      height: 2.2,
+      materialPreset: 'custom-ceiling',
+      slots: { surface: 'library:blue' },
+      holes: [leftHole, rightHole],
+      holeMetadata: [{ source: 'manual' }, { source: 'stair', stairId: 'stair_right' }],
+      autoFromWalls: true,
+    })
+    const rooms = [
+      [
+        { x: 0, y: 0 },
+        { x: 2, y: 0 },
+        { x: 2, y: 3 },
+        { x: 0, y: 3 },
+      ],
+      [
+        { x: 2, y: 0 },
+        { x: 4, y: 0 },
+        { x: 4, y: 3 },
+        { x: 2, y: 3 },
+      ],
+    ]
+
+    const plan = planAutoCeilingsForLevel(rooms, [ceiling], { storeyHeight: 2.5 })
+    const updated = CeilingNode.parse({ ...ceiling, ...plan.update[0]?.data })
+    const surfaces = [updated, ...plan.create]
+    const left = surfaces.find((surface) => surface.polygon.some(([x]) => x === 0))
+    const right = surfaces.find((surface) => surface.polygon.some(([x]) => x === 4))
+
+    expect(plan.create).toHaveLength(1)
+    expect(plan.update).toHaveLength(1)
+    expect(surfaces.every((surface) => surface.height === 2.2)).toBe(true)
+    expect(surfaces.every((surface) => surface.materialPreset === 'custom-ceiling')).toBe(true)
+    expect(surfaces.every((surface) => surface.slots?.surface === 'library:blue')).toBe(true)
+    expect(left?.holes).toEqual([leftHole])
+    expect(left?.holeMetadata).toEqual([{ source: 'manual' }])
+    expect(right?.holes).toEqual([rightHole])
+    expect(right?.holeMetadata).toEqual([{ source: 'stair', stairId: 'stair_right' }])
   })
 })
 
@@ -329,6 +479,108 @@ function createEditorStoreStub() {
   return { getState: () => state }
 }
 
+function roomWithGeneratedSurfaces() {
+  const walls = [
+    WallNode.parse({ id: 'wall_1', start: [0, 0], end: [4, 0], parentId: 'level_0' }),
+    WallNode.parse({ id: 'wall_2', start: [4, 0], end: [4, 3], parentId: 'level_0' }),
+    WallNode.parse({ id: 'wall_3', start: [4, 3], end: [0, 3], parentId: 'level_0' }),
+    WallNode.parse({ id: 'wall_4', start: [0, 3], end: [0, 0], parentId: 'level_0' }),
+  ]
+  const generatedSlab = SlabNode.parse({
+    id: 'slab_main',
+    parentId: 'level_0',
+    polygon: square,
+    autoFromWalls: true,
+  })
+  const generatedCeiling = CeilingNode.parse({
+    id: 'ceiling_main',
+    parentId: 'level_0',
+    polygon: square,
+    autoFromWalls: true,
+  })
+  const nodes = [
+    BuildingNode.parse({ id: 'building_a', children: ['level_0'] }),
+    LevelNode.parse({
+      id: 'level_0',
+      parentId: 'building_a',
+      children: [...walls.map((wall) => wall.id), generatedSlab.id, generatedCeiling.id],
+    }),
+    ...walls,
+    generatedSlab,
+    generatedCeiling,
+  ]
+
+  return Object.fromEntries(nodes.map((node) => [node.id, node])) as Record<string, AnyNode>
+}
+
+describe('generated surface deletion through the detection sync', () => {
+  test('a deleted generated slab stays deleted', () => {
+    const sceneStore = createSceneStoreStub(roomWithGeneratedSurfaces())
+    const unsubscribe = initSpaceDetectionSync(sceneStore, createEditorStoreStub())
+
+    try {
+      const { slab_main: _deleted, ...withoutSlab } = sceneStore.getState().nodes
+      sceneStore.setNodes(withoutSlab)
+
+      expect(
+        Object.values(sceneStore.getState().nodes).filter((node) => node.type === 'slab'),
+      ).toHaveLength(0)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  test('a deleted generated ceiling stays deleted after the next wall edit', () => {
+    const sceneStore = createSceneStoreStub(roomWithGeneratedSurfaces())
+    const unsubscribe = initSpaceDetectionSync(sceneStore, createEditorStoreStub())
+
+    try {
+      const { ceiling_main: _deleted, ...withoutCeiling } = sceneStore.getState().nodes
+      sceneStore.setNodes(withoutCeiling)
+      const wall = sceneStore.getState().nodes.wall_1 as WallNode
+      sceneStore.setNodes({
+        ...sceneStore.getState().nodes,
+        wall_1: { ...wall, height: 2.6 },
+      })
+
+      expect(
+        Object.values(sceneStore.getState().nodes).filter((node) => node.type === 'ceiling'),
+      ).toHaveLength(0)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  test('deleted generated surfaces stay suppressed after the sync is reinitialized', () => {
+    const sceneStore = createSceneStoreStub(roomWithGeneratedSurfaces())
+    let unsubscribe = initSpaceDetectionSync(sceneStore, createEditorStoreStub())
+
+    const {
+      slab_main: _slab,
+      ceiling_main: _ceiling,
+      ...withoutSurfaces
+    } = sceneStore.getState().nodes
+    sceneStore.setNodes(withoutSurfaces)
+    unsubscribe()
+
+    unsubscribe = initSpaceDetectionSync(sceneStore, createEditorStoreStub())
+    try {
+      const wall = sceneStore.getState().nodes.wall_1 as WallNode
+      sceneStore.setNodes({
+        ...sceneStore.getState().nodes,
+        wall_1: { ...wall, height: 2.6 },
+      })
+
+      const surfaces = Object.values(sceneStore.getState().nodes).filter(
+        (node) => node.type === 'slab' || node.type === 'ceiling',
+      )
+      expect(surfaces).toHaveLength(0)
+    } finally {
+      unsubscribe()
+    }
+  })
+})
+
 describe('reactive ceiling re-clamp through the detection sync', () => {
   test('a flush deck created on the level above clamps the existing manual ceiling below', () => {
     const walls = [
@@ -411,6 +663,38 @@ describe('detectSpacesForLevel', () => {
     expect(
       spaces[0]?.boundaryFaces.map((boundary) => `${boundary.wallId}:${boundary.face}`).sort(),
     ).toEqual(walls.map((wall) => `${wall.id}:front`).sort())
+  })
+
+  test('detects a valid room below 0.5 square metres and plans its surfaces', () => {
+    const walls = [
+      WallNode.parse({ start: [0, 0], end: [0.6, 0] }),
+      WallNode.parse({ start: [0.6, 0], end: [0.6, 0.6] }),
+      WallNode.parse({ start: [0.6, 0.6], end: [0, 0.6] }),
+      WallNode.parse({ start: [0, 0.6], end: [0, 0] }),
+    ]
+
+    const { roomPolygons } = detectSpacesForLevel('level-small', walls)
+
+    expect(roomPolygons).toHaveLength(1)
+    expect(areaOf(roomPolygons[0]!)).toBeCloseTo(0.36)
+    expect(planAutoSlabsForLevel(roomPolygons, []).create).toHaveLength(1)
+    expect(planAutoCeilingsForLevel(roomPolygons, []).create).toHaveLength(1)
+  })
+
+  test('detects a valid room above 10,000 square metres and plans its surfaces', () => {
+    const walls = [
+      WallNode.parse({ start: [0, 0], end: [101, 0] }),
+      WallNode.parse({ start: [101, 0], end: [101, 101] }),
+      WallNode.parse({ start: [101, 101], end: [0, 101] }),
+      WallNode.parse({ start: [0, 101], end: [0, 0] }),
+    ]
+
+    const { roomPolygons } = detectSpacesForLevel('level-large', walls)
+
+    expect(roomPolygons).toHaveLength(1)
+    expect(areaOf(roomPolygons[0]!)).toBeCloseTo(10_201)
+    expect(planAutoSlabsForLevel(roomPolygons, []).create).toHaveLength(1)
+    expect(planAutoCeilingsForLevel(roomPolygons, []).create).toHaveLength(1)
   })
 
   test('excludes dangling wall branches from a room boundary', () => {
@@ -635,6 +919,106 @@ describe('planAutoSlabsForLevel', () => {
     expect(plan.update[0]?.data.autoFromWalls).toBeUndefined()
   })
 
+  test('preserves conflicting merged slabs as separate manual surfaces', () => {
+    const leftSlab = SlabNode.parse({
+      polygon: [
+        [0, 0],
+        [4, 0],
+        [4, 3],
+        [0, 3],
+      ],
+      elevation: 0.15,
+      thickness: 0.15,
+      slots: { surface: 'library:red' },
+      autoFromWalls: true,
+    })
+    const rightSlab = SlabNode.parse({
+      polygon: [
+        [4, 0],
+        [8, 0],
+        [8, 3],
+        [4, 3],
+      ],
+      elevation: -0.15,
+      thickness: 0.1,
+      slots: { surface: 'library:blue' },
+      autoFromWalls: true,
+    })
+    const mergedRoom = [
+      { x: 0, y: 0 },
+      { x: 8, y: 0 },
+      { x: 8, y: 3 },
+      { x: 0, y: 3 },
+    ]
+
+    const plan = planAutoSlabsForLevel([mergedRoom], [leftSlab, rightSlab])
+
+    expect(plan.create).toHaveLength(0)
+    expect(plan.delete).toHaveLength(0)
+    expect(plan.update).toEqual(
+      expect.arrayContaining([
+        { id: leftSlab.id, data: { autoFromWalls: false } },
+        { id: rightSlab.id, data: { autoFromWalls: false } },
+      ]),
+    )
+  })
+
+  test('unions openings when compatible slabs merge', () => {
+    const leftHole: Array<[number, number]> = [
+      [1, 1],
+      [2, 1],
+      [2, 2],
+      [1, 2],
+    ]
+    const rightHole: Array<[number, number]> = [
+      [6, 1],
+      [7, 1],
+      [7, 2],
+      [6, 2],
+    ]
+    const leftSlab = SlabNode.parse({
+      polygon: [
+        [0, 0],
+        [4, 0],
+        [4, 3],
+        [0, 3],
+      ],
+      holes: [leftHole],
+      holeMetadata: [{ source: 'manual' }],
+      autoFromWalls: true,
+    })
+    const rightSlab = SlabNode.parse({
+      polygon: [
+        [4, 0],
+        [8, 0],
+        [8, 3],
+        [4, 3],
+      ],
+      holes: [rightHole],
+      holeMetadata: [{ source: 'elevator', elevatorId: 'elevator_right' }],
+      autoFromWalls: true,
+    })
+    const mergedRoom = [
+      { x: 0, y: 0 },
+      { x: 8, y: 0 },
+      { x: 8, y: 3 },
+      { x: 0, y: 3 },
+    ]
+
+    const plan = planAutoSlabsForLevel([mergedRoom], [leftSlab, rightSlab])
+    const survivor = [leftSlab, rightSlab].find((slab) => slab.id === plan.update[0]?.id)
+    const merged = SlabNode.parse({ ...survivor, ...plan.update[0]?.data })
+
+    expect(plan.delete).toHaveLength(1)
+    expect(merged.holes).toEqual(expect.arrayContaining([leftHole, rightHole]))
+    expect(merged.holeMetadata).toEqual(
+      expect.arrayContaining([
+        { source: 'manual' },
+        { source: 'elevator', elevatorId: 'elevator_right' },
+      ]),
+    )
+  })
+
   test('a demoted slab suppresses re-creating an auto slab when the room re-forms', () => {
     const auto = slab(0.05)
 
@@ -674,5 +1058,61 @@ describe('planAutoSlabsForLevel', () => {
     expect(plan.create).toHaveLength(0)
     expect(plan.update).toHaveLength(0)
     expect(plan.delete).toHaveLength(0)
+  })
+
+  test('a split slab inherits customization and keeps each opening with its room', () => {
+    const leftHole: Array<[number, number]> = [
+      [0.5, 0.5],
+      [1, 0.5],
+      [1, 1],
+      [0.5, 1],
+    ]
+    const rightHole: Array<[number, number]> = [
+      [3, 0.5],
+      [3.5, 0.5],
+      [3.5, 1],
+      [3, 1],
+    ]
+    const customized = SlabNode.parse({
+      polygon: square,
+      elevation: 0.2,
+      thickness: 0.1,
+      materialPreset: 'custom-floor',
+      slots: { surface: 'library:oak' },
+      holes: [leftHole, rightHole],
+      holeMetadata: [{ source: 'manual' }, { source: 'stair', stairId: 'stair_right' }],
+      autoFromWalls: true,
+    })
+    const rooms = [
+      [
+        { x: 0, y: 0 },
+        { x: 2, y: 0 },
+        { x: 2, y: 3 },
+        { x: 0, y: 3 },
+      ],
+      [
+        { x: 2, y: 0 },
+        { x: 4, y: 0 },
+        { x: 4, y: 3 },
+        { x: 2, y: 3 },
+      ],
+    ]
+
+    const plan = planAutoSlabsForLevel(rooms, [customized])
+    const updated = SlabNode.parse({ ...customized, ...plan.update[0]?.data })
+    const surfaces = [updated, ...plan.create]
+    const left = surfaces.find((surface) => surface.polygon.some(([x]) => x === 0))
+    const right = surfaces.find((surface) => surface.polygon.some(([x]) => x === 4))
+
+    expect(plan.create).toHaveLength(1)
+    expect(plan.update).toHaveLength(1)
+    expect(surfaces.every((surface) => surface.elevation === 0.2)).toBe(true)
+    expect(surfaces.every((surface) => surface.thickness === 0.1)).toBe(true)
+    expect(surfaces.every((surface) => surface.materialPreset === 'custom-floor')).toBe(true)
+    expect(surfaces.every((surface) => surface.slots?.surface === 'library:oak')).toBe(true)
+    expect(left?.holes).toEqual([leftHole])
+    expect(left?.holeMetadata).toEqual([{ source: 'manual' }])
+    expect(right?.holes).toEqual([rightHole])
+    expect(right?.holeMetadata).toEqual([{ source: 'stair', stairId: 'stair_right' }])
   })
 })

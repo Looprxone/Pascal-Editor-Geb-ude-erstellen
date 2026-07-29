@@ -4,7 +4,10 @@ import {
   DEFAULT_ANGLE_STEP,
   type DoorNode,
   getScaledDimensions,
+  getWallArcData,
+  getWallCurveLength,
   type ItemNode,
+  isCurvedWall,
   resolveWallSupportSlabPatch,
   runAsSingleSceneHistoryStep,
   snapPointAlongAngleRay,
@@ -19,14 +22,16 @@ import { resolveSnapFlags } from '../../../lib/snapping-mode'
 import useEditor, { getActiveSnappingMode, isMagneticSnapActive } from '../../../store/use-editor'
 import {
   distanceSquared,
+  findWallSegmentIntersections,
   findWallSnapTarget,
   findWallSpecialPointSnap,
-  projectPointOntoWall,
+  projectPointOntoWallDetailed,
   WALL_CONNECT_SNAP_RADIUS,
   WALL_JOIN_SNAP_RADIUS,
   type WallDraftSnapResult,
   type WallPlanPoint,
   type WallSnapRadii,
+  wallSegmentsCoverSegment,
 } from './wall-snap-geometry'
 
 // The pure snap geometry lives in `./wall-snap-geometry`; re-exported here so
@@ -54,6 +59,7 @@ type WallSplitIntersection = {
   /** `null` = snap-only outcome: resolve to `point` but split no wall. */
   wallId: WallNode['id'] | null
   point: WallPlanPoint
+  wallT: number
 }
 
 export function getSegmentGridStep(): number {
@@ -73,19 +79,32 @@ export function snapPointToGrid(point: WallPlanPoint, step = WALL_GRID_STEP): Wa
   return [snapScalarToGrid(point[0], step), snapScalarToGrid(point[1], step)]
 }
 
-function splitWallAtPoint(wall: WallNode, splitPoint: WallPlanPoint): [WallNode, WallNode] {
+function splitWallAtPoint(
+  wall: WallNode,
+  splitPoint: WallPlanPoint,
+  wallT: number,
+): [WallNode, WallNode] {
   const { id: _id, parentId: _parentId, children, ...rest } = wall
+  const arc = getWallArcData(wall)
+  const curveOffsets = arc
+    ? ([wallT, 1 - wallT].map((fraction) => {
+        const subArcAngle = Math.abs(arc.delta) * fraction
+        return arc.direction * arc.radius * (1 - Math.cos(subArcAngle / 2))
+      }) as [number, number])
+    : ([wall.curveOffset, wall.curveOffset] as const)
 
   const first = WallSchema.parse({
     ...rest,
     start: wall.start,
     end: splitPoint,
+    curveOffset: curveOffsets[0],
     children: [],
   })
   const second = WallSchema.parse({
     ...rest,
     start: splitPoint,
     end: wall.end,
+    curveOffset: curveOffsets[1],
     children: [],
   })
 
@@ -109,8 +128,9 @@ function findWallIntersection(
   for (const wall of walls) {
     if (ignore.has(wall.id)) continue
 
-    const projected = projectPointOntoWall(point, wall)
-    if (!projected) continue
+    const projection = projectPointOntoWallDetailed(point, wall)
+    if (!projection) continue
+    const { point: projected, wallT } = projection
 
     const candidateDistanceSquared = distanceSquared(point, projected)
     if (
@@ -126,8 +146,8 @@ function findWallIntersection(
         WALL_SPLIT_ENDPOINT_EPSILON * WALL_SPLIT_ENDPOINT_EPSILON,
     )
     best = nearCorner
-      ? { wallId: null, point: [nearCorner[0], nearCorner[1]] }
-      : { wallId: wall.id, point: projected }
+      ? { wallId: null, point: [nearCorner[0], nearCorner[1]], wallT }
+      : { wallId: wall.id, point: projected, wallT }
     bestDistanceSquared = candidateDistanceSquared
   }
 
@@ -147,8 +167,10 @@ function wallHasAttachments(wall: WallNode, nodes: ReturnType<typeof useScene.ge
   })
 }
 
-function wallLength(wall: Pick<WallNode, 'start' | 'end'>) {
-  return Math.hypot(wall.end[0] - wall.start[0], wall.end[1] - wall.start[1])
+function wallLength(wall: WallNode) {
+  return isCurvedWall(wall)
+    ? getWallCurveLength(wall)
+    : Math.hypot(wall.end[0] - wall.start[0], wall.end[1] - wall.start[1])
 }
 
 function getWallAttachmentSpan(node: AnyNode): { min: number; max: number; center: number } | null {
@@ -224,12 +246,12 @@ function remapAttachmentToWall(
 
 function buildAttachmentMigrationPlan(
   wall: WallNode,
-  splitPoint: WallPlanPoint,
+  wallT: number,
   firstWall: WallNode,
   secondWall: WallNode,
   nodes: ReturnType<typeof useScene.getState>['nodes'],
 ): { id: AnyNodeId; data: Partial<AnyNode> }[] | null {
-  const splitDistance = Math.hypot(splitPoint[0] - wall.start[0], splitPoint[1] - wall.start[1])
+  const splitDistance = wallLength(wall) * wallT
   const firstLength = wallLength(firstWall)
   const secondLength = wallLength(secondWall)
   const tolerance = 1e-4
@@ -288,10 +310,10 @@ function splitWallIfNeeded(
     return { walls, point: intersection.point }
   }
 
-  const [first, second] = splitWallAtPoint(wallToSplit, intersection.point)
+  const [first, second] = splitWallAtPoint(wallToSplit, intersection.point, intersection.wallT)
   const attachmentUpdates = buildAttachmentMigrationPlan(
     wallToSplit,
-    intersection.point,
+    intersection.wallT,
     first,
     second,
     nodes,
@@ -454,6 +476,16 @@ export function isSegmentLongEnough(start: WallPlanPoint, end: WallPlanPoint): b
   return distanceSquared(start, end) >= WALL_MIN_LENGTH * WALL_MIN_LENGTH
 }
 
+export function shouldStopWallDraftAfterCommit({
+  locallyCreatedWall,
+  publishedNextStart,
+}: {
+  locallyCreatedWall: WallNode | null
+  publishedNextStart: WallPlanPoint | null
+}): boolean {
+  return locallyCreatedWall === null && publishedNextStart === null
+}
+
 export function createWallOnCurrentLevel(
   start: WallPlanPoint,
   end: WallPlanPoint,
@@ -470,7 +502,7 @@ export function createWallOnCurrentLevel(
   },
 ): WallNode | null {
   const currentLevelId = useViewer.getState().selection.levelId
-  const { createNode, createNodes, deleteNode, nodes } = useScene.getState()
+  const { createNodes, deleteNode, nodes } = useScene.getState()
   const { updateNodes } = useScene.getState()
 
   if (!(currentLevelId && isSegmentLongEnough(start, end))) {
@@ -531,13 +563,37 @@ export function createWallOnCurrentLevel(
       return null
     }
 
-    const duplicateWall = workingWalls.some(
-      (wall) =>
-        (pointsEqual(wall.start, resolvedStart) && pointsEqual(wall.end, resolvedEnd)) ||
-        (pointsEqual(wall.start, resolvedEnd) && pointsEqual(wall.end, resolvedStart)),
-    )
-    if (duplicateWall) {
+    if (wallSegmentsCoverSegment(resolvedStart, resolvedEnd, workingWalls)) {
       return null
+    }
+
+    const interiorEpsilon = 1e-6
+    const splitPoints: WallPlanPoint[] = []
+    const crossings = findWallSegmentIntersections(resolvedStart, resolvedEnd, workingWalls)
+      .filter(
+        (crossing) => crossing.draftT > interiorEpsilon && crossing.draftT < 1 - interiorEpsilon,
+      )
+      .sort((left, right) => left.draftT - right.draftT)
+
+    for (const crossing of crossings) {
+      if (crossing.wallT > interiorEpsilon && crossing.wallT < 1 - interiorEpsilon) {
+        const splitHost = splitWallIfNeeded(
+          { wallId: crossing.wallId, point: crossing.point, wallT: crossing.wallT },
+          workingWalls,
+          nodes,
+          createNodes,
+          updateNodes,
+          deleteNode,
+        )
+        if (!splitHost || splitHost.walls.some((wall) => wall.id === crossing.wallId)) {
+          continue
+        }
+        workingWalls = splitHost.walls
+      }
+
+      if (!splitPoints.some((point) => pointsEqual(point, crossing.point))) {
+        splitPoints.push(crossing.point)
+      }
     }
 
     const wallCount = Object.values(nodes).filter((node) => node.type === 'wall').length
@@ -545,26 +601,37 @@ export function createWallOnCurrentLevel(
     // materials, sides) before the tool activates; merge those first so the
     // drawn wall reproduces the preset. Identity + endpoints always win.
     const defaults = useEditor.getState().toolDefaults.wall ?? {}
-    const wall = WallSchema.parse({
-      ...defaults,
-      name: `Wall ${wallCount + 1}`,
-      start: resolvedStart,
-      end: resolvedEnd,
-    })
+    const vertices = [resolvedStart, ...splitPoints, resolvedEnd]
+    const walls = vertices.slice(0, -1).map((segmentStart, index) =>
+      WallSchema.parse({
+        ...defaults,
+        name: `Wall ${wallCount + index + 1}`,
+        start: segmentStart,
+        end: vertices[index + 1]!,
+      }),
+    )
 
-    createNode(wall, currentLevelId)
-    const createdWall = useScene.getState().nodes[wall.id]
-    if (createdWall?.type === 'wall') {
-      useScene.getState().updateNode(
-        createdWall.id,
-        resolveWallSupportSlabPatch(createdWall, useScene.getState().nodes, {
-          maxElevation: options?.supportCap ?? null,
-        }),
-      )
+    createNodes(walls.map((wall) => ({ node: wall, parentId: currentLevelId })))
+    const committedNodes = useScene.getState().nodes
+    const supportUpdates = walls.flatMap((wall) => {
+      const createdWall = committedNodes[wall.id]
+      if (createdWall?.type !== 'wall') return []
+      return [
+        {
+          id: createdWall.id,
+          data: resolveWallSupportSlabPatch(createdWall, committedNodes, {
+            maxElevation: options?.supportCap ?? null,
+          }),
+        },
+      ]
+    })
+    if (supportUpdates.length > 0) {
+      useScene.getState().updateNodes(supportUpdates)
     }
     sfxEmitter.emit('sfx:structure-build')
 
-    const committedWall = useScene.getState().nodes[wall.id]
-    return committedWall?.type === 'wall' ? committedWall : wall
+    const terminalWall = walls.at(-1)!
+    const committedWall = useScene.getState().nodes[terminalWall.id]
+    return committedWall?.type === 'wall' ? committedWall : terminalWall
   })
 }
